@@ -183,7 +183,7 @@ def score_articles(articles: list[dict]) -> list[dict]:
 
     for batch in _chunk(to_score, 60):
         lines = "\n".join(
-            f"{i+1}. [{a['source']}] {a['title']}"
+            f"{i+1}. [{a['source']}] {a['title']}\n    {a['snippet'][:150]}"
             for i, a in enumerate(batch)
         )
         prompt = (
