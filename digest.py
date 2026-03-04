@@ -1,6 +1,6 @@
 """
 AI Daily Digest
-Fetches RSS feeds → GPT-4o mini scoring & summarization → Gmail delivery
+抓取 RSS + GitHub Trending → GPT-4o mini 中文摘要 → Gmail 推送
 """
 
 import os
@@ -10,31 +10,33 @@ import calendar
 import smtplib
 import concurrent.futures
 from datetime import datetime, timedelta, timezone
-from collections import Counter
+from collections import Counter, defaultdict
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 
+import requests
 import feedparser
+from bs4 import BeautifulSoup
 from openai import OpenAI
 
-from sources import RSS_SOURCES
+from sources import RSS_SOURCES, ARXIV_KEYWORDS, GITHUB_AI_KEYWORDS
 
-# ── Config ────────────────────────────────────────────────────────────────────
-OPENAI_API_KEY   = os.environ["OPENAI_API_KEY"]
-GMAIL_USER       = os.environ["GMAIL_USER"]
-GMAIL_APP_PASS   = os.environ["GMAIL_APP_PASSWORD"]
-RECIPIENT_EMAIL  = os.environ.get("RECIPIENT_EMAIL", GMAIL_USER)
-TOP_N            = int(os.environ.get("TOP_N", "15"))
-HOURS_BACK       = int(os.environ.get("HOURS_BACK", "36"))  # 36h covers timezone drift
+# ── 配置 ──────────────────────────────────────────────────────────────────────
+OPENAI_API_KEY  = os.environ["OPENAI_API_KEY"]
+GMAIL_USER      = os.environ["GMAIL_USER"]
+GMAIL_APP_PASS  = os.environ["GMAIL_APP_PASSWORD"]
+RECIPIENT_EMAIL = os.environ.get("RECIPIENT_EMAIL", GMAIL_USER)
+TOP_N           = int(os.environ.get("TOP_N", "15"))
+HOURS_BACK      = int(os.environ.get("HOURS_BACK", "36"))
 
 client = OpenAI(api_key=OPENAI_API_KEY)
+HEADERS = {"User-Agent": "AI-Daily-Digest/2.0"}
 
 
-# ── Feed Fetching ─────────────────────────────────────────────────────────────
+# ── 工具函数 ───────────────────────────────────────────────────────────────────
 
 def _strip_html(text: str) -> str:
     return re.sub(r"<[^>]+>", " ", text or "").strip()
-
 
 def _parse_date(entry) -> datetime | None:
     for attr in ("published_parsed", "updated_parsed"):
@@ -46,25 +48,43 @@ def _parse_date(entry) -> datetime | None:
                 pass
     return None
 
+def _chunk(lst, n):
+    for i in range(0, len(lst), n):
+        yield lst[i:i + n]
+
+def _is_arxiv_relevant(title: str) -> bool:
+    t = title.lower()
+    return any(kw in t for kw in ARXIV_KEYWORDS)
+
+
+# ── RSS 抓取 ───────────────────────────────────────────────────────────────────
 
 def fetch_feed(source: dict) -> list[dict]:
     try:
-        feed = feedparser.parse(source["url"], request_headers={"User-Agent": "AI-Daily-Digest/1.0"})
+        feed = feedparser.parse(source["url"], request_headers=HEADERS)
         cutoff = datetime.now(timezone.utc) - timedelta(hours=HOURS_BACK)
         articles = []
-        for entry in feed.entries[:30]:  # cap per source
+        for entry in feed.entries[:30]:
             pub = _parse_date(entry)
             if pub is not None and pub < cutoff:
-                continue  # too old
-            snippet = _strip_html(getattr(entry, "summary", "") or getattr(entry, "description", ""))[:400]
+                continue
+            title = (entry.get("title") or "").strip()
+            if not title:
+                continue
+            # arXiv 只保留关键词相关论文
+            if source["category"] == "arXiv精选" and not _is_arxiv_relevant(title):
+                continue
+            snippet = _strip_html(
+                getattr(entry, "summary", "") or getattr(entry, "description", "")
+            )[:500]
             articles.append({
-                "title":     (entry.get("title") or "").strip(),
-                "url":       entry.get("link", ""),
-                "snippet":   snippet,
+                "title":    title,
+                "url":      entry.get("link", ""),
+                "snippet":  snippet,
                 "published": pub.isoformat() if pub else "",
-                "source":    source["name"],
-                "category":  source["category"],
-                "score":     0,
+                "source":   source["name"],
+                "category": source["category"],
+                "score":    0,
             })
         return articles
     except Exception as e:
@@ -72,44 +92,107 @@ def fetch_feed(source: dict) -> list[dict]:
         return []
 
 
-def fetch_all() -> list[dict]:
-    print(f"Fetching {len(RSS_SOURCES)} feeds (parallel)...")
+def fetch_all_rss() -> list[dict]:
+    print(f"抓取 {len(RSS_SOURCES)} 个 RSS 源...")
     articles = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=20) as ex:
         for result in ex.map(fetch_feed, RSS_SOURCES):
             articles.extend(result)
-
-    # Deduplicate by normalised title
+    # 去重（标题归一化）
     seen, deduped = set(), []
     for a in articles:
         key = re.sub(r"\W+", "", a["title"].lower())[:60]
         if key and key not in seen:
             seen.add(key)
             deduped.append(a)
-
-    print(f"  → {len(deduped)} unique articles")
+    print(f"  → {len(deduped)} 篇去重后文章")
     return deduped
 
 
-# ── Scoring ───────────────────────────────────────────────────────────────────
+# ── GitHub Trending 爬取 ──────────────────────────────────────────────────────
 
-def _chunk(lst, n):
-    for i in range(0, len(lst), n):
-        yield lst[i:i + n]
+def fetch_github_trending() -> list[dict]:
+    print("抓取 GitHub Trending...")
+    try:
+        resp = requests.get(
+            "https://github.com/trending?since=daily",
+            headers={**HEADERS, "Accept-Language": "en-US"},
+            timeout=15,
+        )
+        soup = BeautifulSoup(resp.text, "html.parser")
+        repos = []
+        for article in soup.find_all("article", class_="Box-row")[:30]:
+            h2 = article.find("h2")
+            if not h2 or not h2.find("a"):
+                continue
+            href = h2.find("a")["href"].lstrip("/")
+            repo_name = href.replace("/", " / ")
+            url = f"https://github.com/{href}"
 
+            desc_tag = article.find("p")
+            description = desc_tag.get_text(strip=True) if desc_tag else ""
+
+            # 今日新增 star
+            stars_tags = article.find_all("span", class_="d-inline-block")
+            stars_today = ""
+            for tag in stars_tags:
+                text = tag.get_text(strip=True)
+                if "stars today" in text.lower():
+                    stars_today = text.replace("stars today", "").strip()
+                    break
+
+            # 语言
+            lang_tag = article.find("span", itemprop="programmingLanguage")
+            language = lang_tag.get_text(strip=True) if lang_tag else ""
+
+            # 过滤 AI 相关
+            text_check = (repo_name + " " + description).lower()
+            is_ai = any(kw in text_check for kw in GITHUB_AI_KEYWORDS)
+            if not is_ai:
+                continue
+
+            title = f"{repo_name}"
+            if stars_today:
+                title += f"  ⭐+{stars_today}"
+            if language:
+                title += f"  [{language}]"
+
+            repos.append({
+                "title":    title,
+                "url":      url,
+                "snippet":  description,
+                "published": datetime.now(timezone.utc).isoformat(),
+                "source":   "GitHub Trending",
+                "category": "GitHub AI Trending",
+                "score":    8,  # trending 直接给高基础分
+            })
+
+        print(f"  → {len(repos)} 个 AI 相关 trending 仓库")
+        return repos
+    except Exception as e:
+        print(f"  [SKIP] GitHub Trending: {e}")
+        return []
+
+
+# ── 评分 ───────────────────────────────────────────────────────────────────────
 
 def score_articles(articles: list[dict]) -> list[dict]:
-    """Score all articles in batches of 60. Returns sorted by score desc."""
-    print("Scoring articles...")
-    for batch in _chunk(articles, 60):
-        lines = "\n".join(f"{i+1}. [{a['source']}] {a['title']}" for i, a in enumerate(batch))
+    # GitHub Trending 已有固定分，只评其余文章
+    to_score = [a for a in articles if a["category"] != "GitHub AI Trending"]
+    print(f"评分 {len(to_score)} 篇文章...")
+
+    for batch in _chunk(to_score, 60):
+        lines = "\n".join(
+            f"{i+1}. [{a['source']}] {a['title']}"
+            for i, a in enumerate(batch)
+        )
         prompt = (
-            "You are an AI/tech news curator. Score each article 1–10 for relevance to AI practitioners "
-            "(researchers, engineers, product managers).\n"
-            "Criteria: AI/ML relevance 40%, importance/impact 30%, practical value 30%.\n\n"
-            f"Articles:\n{lines}\n\n"
-            "Return ONLY a JSON array of integers, one score per article, in order. "
-            "Example: [8,3,9,5,...]"
+            "你是 AI 从业者的资讯编辑。对每篇文章按以下标准打分 1-10：\n"
+            "- AI/ML 相关性 40%（越核心越高）\n"
+            "- 重要性/影响力 30%（突破性进展、大厂发布、重磅论文）\n"
+            "- 实用价值 30%（工程师/研究者能直接用到）\n\n"
+            f"文章列表：\n{lines}\n\n"
+            "只返回 JSON 整数数组，顺序与文章一一对应。示例：[8,3,9,5,...]"
         )
         try:
             resp = client.chat.completions.create(
@@ -121,7 +204,7 @@ def score_articles(articles: list[dict]) -> list[dict]:
             m = re.search(r"\[[\d,\s]+\]", content)
             scores = json.loads(m.group()) if m else [5] * len(batch)
         except Exception as e:
-            print(f"  [WARN] scoring error: {e}")
+            print(f"  [WARN] 评分出错: {e}")
             scores = [5] * len(batch)
 
         for i, art in enumerate(batch):
@@ -130,30 +213,39 @@ def score_articles(articles: list[dict]) -> list[dict]:
     return sorted(articles, key=lambda x: x["score"], reverse=True)
 
 
-# ── Summarisation ─────────────────────────────────────────────────────────────
+# ── 中文摘要生成 ───────────────────────────────────────────────────────────────
 
-def summarise_top(articles: list[dict]) -> list[dict]:
-    """Generate structured summaries for top articles."""
-    print(f"Summarising top {len(articles)} articles...")
+def summarise(articles: list[dict]) -> list[dict]:
+    """
+    评分 8+：5-6句深度摘要 + 对从业者的影响
+    普通：3-4句标准摘要
+    """
+    if not articles:
+        return articles
+
+    print(f"生成 {len(articles)} 篇中文摘要...")
     block = "\n\n".join(
-        f"Article {i+1}:\nTitle: {a['title']}\nSource: {a['source']}\nSnippet: {a['snippet']}"
+        f"文章{i+1}（评分{a['score']}）：\n标题：{a['title']}\n来源：{a['source']}\n摘录：{a['snippet']}"
         for i, a in enumerate(articles)
     )
     prompt = (
-        "You are writing a bilingual AI daily digest for Chinese-speaking AI professionals.\n"
-        "For each article provide:\n"
-        "  zh_title   – concise Chinese translation of the title\n"
-        "  summary    – 2-3 sentences English: problem → key insight → takeaway\n"
-        "  why_cn     – one-sentence Chinese: why this matters today\n"
-        "  keywords   – 2-3 short English keywords\n\n"
-        f"Articles:\n{block}\n\n"
-        "Return a JSON array (one object per article) with keys: index, zh_title, summary, why_cn, keywords."
+        "你是专业的 AI 行业中文分析师，为中文 AI 从业者撰写每日简报。\n"
+        "对每篇文章生成**全中文**内容，格式如下：\n\n"
+        "- zh_title：简洁的中文标题（不超过25字）\n"
+        "- summary：\n"
+        "  * 评分 ≥ 8（重要）：5-6句，涵盖背景→核心方法/发布内容→主要亮点→数据/效果→对行业的影响\n"
+        "  * 评分 < 8（普通）：3-4句，涵盖背景→核心内容→结论/意义\n"
+        "- why_cn：一句话，说明今天这篇为什么值得关注（直接、犀利）\n"
+        "- keywords：2-3个英文技术关键词\n\n"
+        f"文章列表：\n{block}\n\n"
+        "返回 JSON 数组，每个对象包含：index, zh_title, summary, why_cn, keywords"
     )
     try:
         resp = client.chat.completions.create(
             model="gpt-4o-mini",
             messages=[{"role": "user", "content": prompt}],
             temperature=0.4,
+            max_tokens=4000,
         )
         content = resp.choices[0].message.content or ""
         m = re.search(r"\[.*\]", content, re.DOTALL)
@@ -164,124 +256,175 @@ def summarise_top(articles: list[dict]) -> list[dict]:
                 if 0 <= idx < len(articles):
                     articles[idx].update(item)
     except Exception as e:
-        print(f"  [WARN] summarise error: {e}")
+        print(f"  [WARN] 摘要生成出错: {e}")
     return articles
 
 
-# ── Email Rendering ───────────────────────────────────────────────────────────
+# ── 邮件渲染 ───────────────────────────────────────────────────────────────────
 
-def _score_badge(score: int) -> str:
+def _badge(score: int) -> str:
     color = "#e74c3c" if score >= 8 else "#e67e22" if score >= 6 else "#95a5a6"
     return (
         f'<span style="background:{color};color:#fff;border-radius:50%;'
         f'display:inline-block;width:26px;height:26px;line-height:26px;'
-        f'text-align:center;font-size:13px;font-weight:bold;">{score}</span>'
+        f'text-align:center;font-size:12px;font-weight:bold;flex-shrink:0;">{score}</span>'
     )
 
+def _article_card(a: dict, rank: int | None = None) -> str:
+    zh    = a.get("zh_title") or a["title"]
+    summ  = a.get("summary") or a["snippet"] or ""
+    why   = a.get("why_cn", "")
+    kws   = a.get("keywords", [])
+    score = a.get("score", 0)
+    border = "#e74c3c" if score >= 8 else "#e67e22" if score >= 6 else "#bdc3c7"
+    rank_html = f'<span style="color:#95a5a6;margin-right:6px;">#{rank}</span>' if rank else ""
+    kw_html = "".join(
+        f'<span style="background:#e8f4fd;padding:2px 7px;border-radius:10px;'
+        f'font-size:11px;margin-right:4px;">{k}</span>'
+        for k in kws
+    )
+    return f"""
+<div style="border-left:4px solid {border};padding:12px 14px;margin-bottom:12px;
+            background:#fafafa;border-radius:0 8px 8px 0;">
+  <div style="display:flex;align-items:flex-start;gap:10px;">
+    <div style="flex:1;min-width:0;">
+      <div style="font-size:11px;color:#95a5a6;margin-bottom:3px;">
+        {rank_html}{a['source']} · {a['category']}
+      </div>
+      <h3 style="margin:0 0 6px;font-size:15px;line-height:1.4;">
+        <a href="{a['url']}" style="color:#2c3e50;text-decoration:none;">{zh}</a>
+      </h3>
+      <p style="margin:0 0 6px;color:#444;font-size:13px;line-height:1.7;">{summ}</p>
+      {"<p style='margin:0 0 6px;color:#c0392b;font-size:12px;'>💡 " + why + "</p>" if why else ""}
+      <div>{kw_html}</div>
+    </div>
+    {_badge(score)}
+  </div>
+</div>"""
 
-def render_html(top: list[dict], all_articles: list[dict]) -> str:
+def _section_header(emoji: str, title: str) -> str:
+    return f"""
+<div style="margin:24px 0 12px;padding:8px 14px;background:#f0f4ff;
+            border-radius:8px;font-size:16px;font-weight:700;color:#2c3e50;">
+  {emoji} {title}
+</div>"""
+
+def render_html(top: list[dict], all_articles: list[dict], github_trending: list[dict]) -> str:
     today_cn = datetime.now().strftime("%Y年%m月%d日")
     today_en = datetime.now().strftime("%Y-%m-%d")
     cat_counts = Counter(a["category"] for a in all_articles)
 
+    # 分类统计 pills
     cat_pills = "".join(
-        f'<span style="margin:2px 6px 2px 0;padding:3px 10px;background:#ecf0f1;'
+        f'<span style="margin:2px 5px 2px 0;padding:3px 9px;background:#ecf0f1;'
         f'border-radius:12px;font-size:12px;display:inline-block;">'
         f'<b>{cat}</b> {cnt}</span>'
         for cat, cnt in cat_counts.most_common()
     )
 
-    cards = ""
-    for i, a in enumerate(top, 1):
-        zh    = a.get("zh_title") or a["title"]
-        summ  = a.get("summary") or a["snippet"] or ""
-        why   = a.get("why_cn", "")
-        kws   = a.get("keywords", [])
-        score = a.get("score", 0)
-        kw_html = "".join(
-            f'<span style="background:#e8f4fd;padding:2px 8px;border-radius:10px;'
-            f'font-size:11px;margin-right:4px;">{k}</span>'
-            for k in kws
-        )
-        border = "#e74c3c" if score >= 8 else "#e67e22" if score >= 6 else "#bdc3c7"
-        cards += f"""
-<div style="border-left:4px solid {border};padding:14px 16px;margin-bottom:14px;
-            background:#fafafa;border-radius:0 8px 8px 0;">
-  <div style="display:flex;align-items:flex-start;gap:10px;">
-    <div style="flex:1;">
-      <div style="font-size:11px;color:#95a5a6;margin-bottom:4px;">
-        #{i} · {a['source']} · {a['category']}
-      </div>
-      <h3 style="margin:0 0 6px;font-size:15px;line-height:1.4;">
-        <a href="{a['url']}" style="color:#2c3e50;text-decoration:none;">{zh}</a>
-      </h3>
-      <p style="margin:0 0 6px;color:#555;font-size:13px;line-height:1.6;">{summ}</p>
-      {"<p style='margin:0 0 6px;color:#c0392b;font-size:12px;'>💡 " + why + "</p>" if why else ""}
-      <div>{kw_html}</div>
-    </div>
-    <div style="flex-shrink:0;">{_score_badge(score)}</div>
-  </div>
-</div>"""
+    # 今日精选 TOP
+    top_cards = "".join(_article_card(a, i + 1) for i, a in enumerate(top))
+
+    # GitHub Trending 板块
+    gh_cards = "".join(_article_card(a) for a in github_trending[:10])
+    gh_section = (
+        _section_header("📈", "GitHub AI Trending 今日热榜") + gh_cards
+    ) if gh_cards else ""
+
+    # arXiv 精选板块
+    arxiv_arts = [a for a in all_articles if a["category"] == "arXiv精选"]
+    arxiv_arts = sorted(arxiv_arts, key=lambda x: x["score"], reverse=True)[:5]
+    arxiv_cards = "".join(_article_card(a) for a in arxiv_arts)
+    arxiv_section = (
+        _section_header("📄", "arXiv 今日精读（LLM · Agent · RAG · Reasoning）") + arxiv_cards
+    ) if arxiv_cards else ""
+
+    # 中国AI动态板块
+    cn_arts = [a for a in all_articles if a["category"] == "中国AI动态"]
+    cn_arts = sorted(cn_arts, key=lambda x: x["score"], reverse=True)[:5]
+    cn_cards = "".join(_article_card(a) for a in cn_arts)
+    cn_section = (
+        _section_header("🇨🇳", "中国 AI 动态") + cn_cards
+    ) if cn_cards else ""
+
+    total_count = len(all_articles) + len(github_trending)
 
     return f"""<!DOCTYPE html>
 <html><head><meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 </head>
 <body style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;
-             max-width:680px;margin:0 auto;padding:20px;color:#2c3e50;background:#fff;">
+             max-width:700px;margin:0 auto;padding:20px;color:#2c3e50;background:#fff;">
 
   <!-- Header -->
   <div style="background:linear-gradient(135deg,#667eea,#764ba2);
               padding:24px;border-radius:12px;margin-bottom:20px;color:#fff;">
     <div style="font-size:22px;font-weight:700;">🤖 AI Daily Digest</div>
-    <div style="opacity:.85;margin-top:4px;">{today_cn} &nbsp;·&nbsp; {today_en}</div>
+    <div style="opacity:.85;margin-top:4px;font-size:14px;">
+      {today_cn} &nbsp;·&nbsp; {today_en}
+    </div>
   </div>
 
-  <!-- Stats row -->
-  <table width="100%" cellspacing="0" cellpadding="0" style="margin-bottom:20px;">
+  <!-- 数据概览 -->
+  <table width="100%" cellspacing="0" cellpadding="0" style="margin-bottom:16px;">
     <tr>
-      <td width="33%" style="padding:4px;">
-        <div style="background:#f0f4ff;padding:14px;border-radius:8px;text-align:center;">
-          <div style="font-size:26px;font-weight:700;color:#667eea;">{len(all_articles)}</div>
-          <div style="font-size:11px;color:#7f8c8d;">今日抓取文章</div>
+      <td width="25%" style="padding:4px;">
+        <div style="background:#f0f4ff;padding:12px;border-radius:8px;text-align:center;">
+          <div style="font-size:24px;font-weight:700;color:#667eea;">{total_count}</div>
+          <div style="font-size:11px;color:#7f8c8d;">抓取文章</div>
         </div>
       </td>
-      <td width="33%" style="padding:4px;">
-        <div style="background:#f0fff4;padding:14px;border-radius:8px;text-align:center;">
-          <div style="font-size:26px;font-weight:700;color:#27ae60;">
+      <td width="25%" style="padding:4px;">
+        <div style="background:#f0fff4;padding:12px;border-radius:8px;text-align:center;">
+          <div style="font-size:24px;font-weight:700;color:#27ae60;">
             {len(set(a['source'] for a in all_articles))}
           </div>
           <div style="font-size:11px;color:#7f8c8d;">信息源</div>
         </div>
       </td>
-      <td width="33%" style="padding:4px;">
-        <div style="background:#fff8f0;padding:14px;border-radius:8px;text-align:center;">
-          <div style="font-size:26px;font-weight:700;color:#e67e22;">{len(top)}</div>
+      <td width="25%" style="padding:4px;">
+        <div style="background:#fff8f0;padding:12px;border-radius:8px;text-align:center;">
+          <div style="font-size:24px;font-weight:700;color:#e67e22;">{len(github_trending)}</div>
+          <div style="font-size:11px;color:#7f8c8d;">Trending 仓库</div>
+        </div>
+      </td>
+      <td width="25%" style="padding:4px;">
+        <div style="background:#fdf0ff;padding:12px;border-radius:8px;text-align:center;">
+          <div style="font-size:24px;font-weight:700;color:#9b59b6;">{len(top)}</div>
           <div style="font-size:11px;color:#7f8c8d;">AI 精选</div>
         </div>
       </td>
     </tr>
   </table>
 
-  <!-- Category overview -->
-  <div style="background:#f8f9fa;padding:12px 14px;border-radius:8px;
+  <!-- 分类概览 -->
+  <div style="background:#f8f9fa;padding:10px 14px;border-radius:8px;
               margin-bottom:20px;font-size:12px;">
-    📊 分类概览：{cat_pills}
+    📊 {cat_pills}
   </div>
 
-  <!-- Top articles -->
-  <h2 style="font-size:17px;margin:0 0 12px;">🔥 今日精选 TOP {len(top)}</h2>
-  {cards}
+  <!-- 今日精选 TOP -->
+  {_section_header("🔥", f"今日精选 TOP {len(top)}")}
+  {top_cards}
+
+  <!-- GitHub Trending -->
+  {gh_section}
+
+  <!-- arXiv -->
+  {arxiv_section}
+
+  <!-- 中国AI -->
+  {cn_section}
 
   <!-- Footer -->
   <div style="margin-top:28px;padding-top:14px;border-top:1px solid #ecf0f1;
               font-size:11px;color:#bdc3c7;text-align:center;">
-    AI Daily Digest · 由 GPT-4o mini 自动生成 · {today_en}
+    AI Daily Digest v2 · GPT-4o mini 驱动 · {today_en}
   </div>
 </body></html>"""
 
 
-# ── Email Sending ─────────────────────────────────────────────────────────────
+# ── 发送邮件 ───────────────────────────────────────────────────────────────────
 
 def send_email(html: str, subject: str):
     msg = MIMEMultipart("alternative")
@@ -289,30 +432,44 @@ def send_email(html: str, subject: str):
     msg["From"]    = GMAIL_USER
     msg["To"]      = RECIPIENT_EMAIL
     msg.attach(MIMEText(html, "html", "utf-8"))
-
     with smtplib.SMTP("smtp.gmail.com", 587) as s:
         s.starttls()
         s.login(GMAIL_USER, GMAIL_APP_PASS)
         s.sendmail(GMAIL_USER, RECIPIENT_EMAIL, msg.as_string())
-    print(f"  → Email sent to {RECIPIENT_EMAIL}")
+    print(f"  → 邮件已发送至 {RECIPIENT_EMAIL}")
 
 
-# ── Main ──────────────────────────────────────────────────────────────────────
+# ── 主流程 ────────────────────────────────────────────────────────────────────
 
 def main():
-    all_articles = fetch_all()
-    if not all_articles:
-        print("No articles — aborting.")
+    # 并行抓取 RSS 和 GitHub Trending
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+        f_rss = ex.submit(fetch_all_rss)
+        f_gh  = ex.submit(fetch_github_trending)
+        all_articles   = f_rss.result()
+        github_trending = f_gh.result()
+
+    if not all_articles and not github_trending:
+        print("没有抓到内容，退出。")
         return
 
-    scored  = score_articles(all_articles)
-    top     = summarise_top(scored[:TOP_N])
-    html    = render_html(top, all_articles)
+    scored       = score_articles(all_articles)
+    top          = scored[:TOP_N]
+    top_with_sum = summarise(top)
+
+    # arXiv 和中国AI 也生成摘要
+    arxiv_extra = [a for a in scored if a["category"] == "arXiv精选"][:5]
+    cn_extra    = [a for a in scored if a["category"] == "中国AI动态"][:5]
+    extra       = [a for a in arxiv_extra + cn_extra if a not in top_with_sum]
+    if extra:
+        summarise(extra)
+
+    html = render_html(top_with_sum, scored, github_trending)
 
     date_str = datetime.now().strftime("%m/%d")
-    subject  = f"🤖 AI Daily Digest {date_str} · {len(all_articles)} 篇 → 精选 {len(top)} 篇"
+    subject  = f"🤖 AI日报 {date_str} · 精选{len(top)}篇 · Trending{len(github_trending)}项"
     send_email(html, subject)
-    print("Done.")
+    print("完成。")
 
 
 if __name__ == "__main__":
