@@ -231,11 +231,12 @@ def summarise(articles: list[dict]) -> list[dict]:
     prompt = (
         "你是专业的 AI 行业中文分析师，为中文 AI 从业者撰写每日简报。\n"
         "对每篇文章生成**全中文**内容，格式如下：\n\n"
-        "- zh_title：简洁的中文标题（不超过25字）\n"
+        "- zh_title：简洁的中文标题（不超过25字；若是 GitHub 仓库则翻译仓库名+一句话定性）\n"
         "- summary：\n"
-        "  * 评分 ≥ 8（重要）：5-6句，涵盖背景→核心方法/发布内容→主要亮点→数据/效果→对行业的影响\n"
-        "  * 评分 < 8（普通）：3-4句，涵盖背景→核心内容→结论/意义\n"
-        "- why_cn：一句话，说明今天这篇为什么值得关注（直接、犀利）\n"
+        "  * 若是 GitHub 仓库：3-4句，说明这个项目是什么、解决什么问题、核心特性、适合谁用\n"
+        "  * 评分 ≥ 8（重要文章）：5-6句，涵盖背景→核心方法/发布内容→主要亮点→数据/效果→对行业的影响\n"
+        "  * 评分 < 8（普通文章）：3-4句，涵盖背景→核心内容→结论/意义\n"
+        "- why_cn：一句话，说明今天这篇/这个项目为什么值得关注（直接、犀利）\n"
         "- keywords：2-3个英文技术关键词\n\n"
         f"文章列表：\n{block}\n\n"
         "返回 JSON 数组，每个对象包含：index, zh_title, summary, why_cn, keywords"
@@ -456,6 +457,10 @@ def main():
     scored       = score_articles(all_articles)
     top          = scored[:TOP_N]
     top_with_sum = summarise(top)
+
+    # GitHub Trending 生成中文摘要
+    if github_trending:
+        summarise(github_trending[:10])
 
     # arXiv 和中国AI 也生成摘要
     arxiv_extra = [a for a in scored if a["category"] == "arXiv精选"][:5]
