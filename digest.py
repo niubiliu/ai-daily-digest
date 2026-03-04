@@ -310,7 +310,34 @@ def _section_header(emoji: str, title: str) -> str:
   {emoji} {title}
 </div>"""
 
-def render_html(top: list[dict], all_articles: list[dict], github_trending: list[dict]) -> str:
+def _new_sources_banner(new_sources: list[dict]) -> str:
+    if not new_sources:
+        return ""
+    items = "".join(
+        f'<li style="margin-bottom:4px;">'
+        f'<a href="{s["url"]}" style="color:#e67e22;">{s["name"]}</a>'
+        f'</li>'
+        for s in new_sources
+    )
+    return f"""
+<div style="margin-top:24px;padding:16px;background:#fff8ec;border:1px solid #f0c070;
+            border-radius:8px;">
+  <div style="font-size:15px;font-weight:700;color:#e67e22;margin-bottom:8px;">
+    📢 发现 {len(new_sources)} 个新热门源（每2个月自动检查）
+  </div>
+  <p style="margin:0 0 8px;font-size:13px;color:#555;">
+    以下源目前未在订阅列表中，可能值得添加：
+  </p>
+  <ul style="margin:0;padding-left:18px;font-size:13px;color:#333;">
+    {items}
+  </ul>
+  <p style="margin:8px 0 0;font-size:12px;color:#999;">
+    如需更新，告诉 Claude Code「帮我更新 sources.py」即可。
+  </p>
+</div>"""
+
+
+def render_html(top: list[dict], all_articles: list[dict], github_trending: list[dict], new_sources: list[dict] = None) -> str:
     today_cn = datetime.now().strftime("%Y年%m月%d日")
     today_en = datetime.now().strftime("%Y-%m-%d")
     cat_counts = Counter(a["category"] for a in all_articles)
@@ -417,12 +444,69 @@ def render_html(top: list[dict], all_articles: list[dict], github_trending: list
   <!-- 中国AI -->
   {cn_section}
 
+  <!-- 新源提醒（每2个月） -->
+  {_new_sources_banner(new_sources or [])}
+
   <!-- Footer -->
   <div style="margin-top:28px;padding-top:14px;border-top:1px solid #ecf0f1;
               font-size:11px;color:#bdc3c7;text-align:center;">
     AI Daily Digest v2 · GPT-4o mini 驱动 · {today_en}
   </div>
 </body></html>"""
+
+
+# ── 新源检查（每2个月） ────────────────────────────────────────────────────────
+
+AWESOME_URL = "https://raw.githubusercontent.com/alternbits/awesome-ai-newsletters/main/README.md"
+
+def check_new_sources() -> list[dict]:
+    """从 awesome-ai-newsletters 列表检查是否有我们没收录的热门源。"""
+    today = datetime.now()
+    # 每2个月的1号执行（偶数月：2,4,6,8,10,12）
+    if not (today.day == 1 and today.month % 2 == 0):
+        return []
+
+    print("检查新热门源...")
+    try:
+        resp = requests.get(AWESOME_URL, timeout=10, headers=HEADERS)
+        resp.raise_for_status()
+        lines = resp.text.splitlines()
+
+        # 提取 markdown 链接：[Name](URL)
+        pattern = re.compile(r"\[([^\]]+)\]\((https?://[^\)]+)\)")
+        found = []
+        for line in lines:
+            for name, url in pattern.findall(line):
+                if any(skip in url for skip in ["github.com/alternbits", "shields.io", "badge"]):
+                    continue
+                found.append({"name": name.strip(), "url": url.strip()})
+
+        # 与现有源对比（按域名去重）
+        existing_domains = set()
+        for s in RSS_SOURCES:
+            try:
+                domain = re.search(r"https?://([^/]+)", s["url"]).group(1)
+                existing_domains.add(domain)
+            except Exception:
+                pass
+
+        new_ones = []
+        seen = set()
+        for item in found:
+            try:
+                domain = re.search(r"https?://([^/]+)", item["url"]).group(1)
+            except Exception:
+                continue
+            if domain not in existing_domains and domain not in seen:
+                seen.add(domain)
+                new_ones.append(item)
+
+        print(f"  → 发现 {len(new_ones)} 个未收录的源")
+        return new_ones[:10]  # 最多展示10个
+
+    except Exception as e:
+        print(f"  [SKIP] 新源检查失败: {e}")
+        return []
 
 
 # ── 发送邮件 ───────────────────────────────────────────────────────────────────
@@ -469,7 +553,8 @@ def main():
     if extra:
         summarise(extra)
 
-    html = render_html(top_with_sum, scored, github_trending)
+    new_sources = check_new_sources()
+    html = render_html(top_with_sum, scored, github_trending, new_sources)
 
     date_str = datetime.now().strftime("%m/%d")
     subject  = f"🤖 AI日报 {date_str} · 精选{len(top)}篇 · Trending{len(github_trending)}项"
