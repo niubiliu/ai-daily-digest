@@ -25,7 +25,7 @@ from sources import RSS_SOURCES, ARXIV_KEYWORDS, GITHUB_AI_KEYWORDS
 OPENAI_API_KEY  = os.environ["OPENAI_API_KEY"]
 GMAIL_USER      = os.environ["GMAIL_USER"]
 GMAIL_APP_PASS  = os.environ["GMAIL_APP_PASSWORD"]
-RECIPIENT_EMAIL = os.environ.get("RECIPIENT_EMAIL", GMAIL_USER)
+RECIPIENT_EMAILS = [e.strip() for e in os.environ.get("RECIPIENT_EMAIL", GMAIL_USER).split(",") if e.strip()]
 TOP_N           = int(os.environ.get("TOP_N", "15"))
 HOURS_BACK      = int(os.environ.get("HOURS_BACK", "36"))
 
@@ -515,13 +515,13 @@ def send_email(html: str, subject: str):
     msg = MIMEMultipart("alternative")
     msg["Subject"] = subject
     msg["From"]    = GMAIL_USER
-    msg["To"]      = RECIPIENT_EMAIL
+    msg["To"]      = ", ".join(RECIPIENT_EMAILS)
     msg.attach(MIMEText(html, "html", "utf-8"))
     with smtplib.SMTP("smtp.gmail.com", 587) as s:
         s.starttls()
         s.login(GMAIL_USER, GMAIL_APP_PASS)
-        s.sendmail(GMAIL_USER, RECIPIENT_EMAIL, msg.as_string())
-    print(f"  → 邮件已发送至 {RECIPIENT_EMAIL}")
+        s.sendmail(GMAIL_USER, RECIPIENT_EMAILS, msg.as_string())
+    print(f"  → 邮件已发送至 {', '.join(RECIPIENT_EMAILS)}")
 
 
 # ── 主流程 ────────────────────────────────────────────────────────────────────
