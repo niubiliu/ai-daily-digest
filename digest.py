@@ -360,7 +360,8 @@ def render_html(top: list[dict], all_articles: list[dict], github_trending: list
     ) if gh_cards else ""
 
     # arXiv 精选板块
-    arxiv_arts = [a for a in all_articles if a["category"] == "arXiv精选"]
+    top_set = set(id(a) for a in top)
+    arxiv_arts = [a for a in all_articles if a["category"] == "arXiv精选" and id(a) not in top_set]
     arxiv_arts = sorted(arxiv_arts, key=lambda x: x["score"], reverse=True)[:5]
     arxiv_cards = "".join(_article_card(a) for a in arxiv_arts)
     arxiv_section = (
@@ -368,7 +369,7 @@ def render_html(top: list[dict], all_articles: list[dict], github_trending: list
     ) if arxiv_cards else ""
 
     # 中国AI动态板块
-    cn_arts = [a for a in all_articles if a["category"] == "中国AI动态"]
+    cn_arts = [a for a in all_articles if a["category"] == "中国AI动态" and id(a) not in top_set]
     cn_arts = sorted(cn_arts, key=lambda x: x["score"], reverse=True)[:5]
     cn_cards = "".join(_article_card(a) for a in cn_arts)
     cn_section = (
