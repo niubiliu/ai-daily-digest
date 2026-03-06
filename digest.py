@@ -515,7 +515,7 @@ def send_email(html: str, subject: str):
     msg = MIMEMultipart("alternative")
     msg["Subject"] = subject
     msg["From"]    = GMAIL_USER
-    msg["To"]      = ", ".join(RECIPIENT_EMAILS)
+    msg["To"]      = GMAIL_USER
     msg.attach(MIMEText(html, "html", "utf-8"))
     with smtplib.SMTP("smtp.gmail.com", 587) as s:
         s.starttls()
